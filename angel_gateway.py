@@ -196,6 +196,7 @@ def connect(user_id: str, body: dict, *, fetch=None, now=None) -> dict:
     with LOCK:
         _SESSIONS[user_id] = {
             'jwt': jwt, 'apiKey': api_key, 'client': result_client,
+            'feed': data.get('feedToken'),
             'verifiedAt': verified, 'maskedClientCode': _mask_client(result_client),
             'expires': trading_day_expiry(current),
         }

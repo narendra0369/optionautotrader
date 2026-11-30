@@ -19,7 +19,8 @@ from live_gateway import capabilities, status as live_status, user_from_token, p
 from dual_brokers import catalog as broker_catalog, delta_product, delta_products, delta_candles
 from angel_gateway import status as angel_status, connect as angel_connect, disconnect as angel_disconnect, AuthError
 from live_v7.readiness import status as v7_dev_readiness
-from live_v7 import chartx_ohlc_bridge
+from live_v7 import chartx_ohlc_bridge, chartx_index_ticks
+import angel_gateway
 from live_v7.owner_live_unlock_v46 import live_unlock_status as v46_live_unlock_status
 from live_v7.owner_activation_coordinator_v50 import inspect_owner_activation
 from live_v7.render_aws_relay_v48 import forward_owner_control, RelayBlocked
@@ -173,6 +174,42 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path)
+        if path.path == '/api/chartx/index-ticks':
+            if self.headers.get('Origin'):
+                return self._json(403, {'error': 'Server-to-server request required'})
+            params = parse_qs(path.query)
+            symbol = params.get('symbol', [''])[0]
+            cursor = params.get('after', ['0'])[0]
+            if symbol not in chartx_index_ticks.INSTRUMENTS or not cursor.isascii() or not cursor.isdigit() or len(cursor)>16:
+                return self._json(400, {'error': 'Unsupported index tick query'})
+            try:
+                session = chartx_ohlc_bridge.authenticate(
+                    symbol, '1m', self.headers.get('X-ChartX-Timestamp', ''),
+                    self.headers.get('X-ChartX-Signature', ''), scope='chartx-ticks-v1:' + cursor)
+                if not session.get('feed'):
+                    raise PermissionError('Verify your Angel login for live index data')
+            except PermissionError as exc:
+                return self._json(403, {'error': str(exc)})
+            owner = os.getenv('OPTIONX_OWNER_USER_ID', '').strip()
+
+            def valid(identity):
+                current = angel_gateway._clean_session(owner, time.time())
+                return bool(current and current['verifiedAt'] == identity)
+
+            credentials = {**session, 'key': session['apiKey']}
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-store, no-transform')
+            self.end_headers()
+            try:
+                self.wfile.write(b': connected\n\n')
+                self.wfile.flush()
+                for event in chartx_index_ticks.HUB.stream(credentials, valid, symbol, int(cursor)):
+                    self.wfile.write(event)
+                    self.wfile.flush()
+            except OSError:
+                pass
+            return
         if path.path == '/api/chartx/ohlc':
             # Server-to-server read-only route. No browser origin, no broker login,
             # no order calls, no session or account details returned.

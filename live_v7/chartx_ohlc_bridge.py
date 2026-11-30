@@ -7,7 +7,7 @@ MASTER_URL="https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPI
 CANDLES_URL="https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData"
 MAX_MASTER_BYTES=75*1024*1024
 IST=ZoneInfo("Asia/Kolkata")
-INDEX={"NIFTY":("NSE",{"nifty50"}),"BANKNIFTY":("NSE",{"niftybank","banknifty"}),"SENSEX":("BSE",{"sensex","bsesensex","spbsesensex","spbseindexsensex"}),"FINNIFTY":("NSE",{"niftyfinancialservices","niftyfinancialservice","finnifty"})}
+INDEX={"NIFTY":("NSE",{"nifty50"}),"BANKNIFTY":("NSE",{"niftybank","banknifty"}),"SENSEX":("BSE",{"sensex","bsesensex","spbsesensex","spbseindexsensex"}),"FINNIFTY":("NSE",{"niftyfinancialservices","niftyfinancialservice","niftyfinservice","finnifty"})}
 INTERVAL={"1m":("ONE_MINUTE",60,3),"3m":("THREE_MINUTE",180,7),"5m":("FIVE_MINUTE",300,14),"10m":("TEN_MINUTE",600,25),"15m":("FIFTEEN_MINUTE",900,30),"30m":("THIRTY_MINUTE",1800,60),"1h":("ONE_HOUR",3600,100),"1d":("ONE_DAY",86400,365)}
 LOCK=threading.Lock()
 MASTER=None
@@ -17,7 +17,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs): return None
 def request(req,timeout):
     return urllib.request.build_opener(NoRedirect(),urllib.request.HTTPSHandler(context=ssl.create_default_context())).open(req,timeout=timeout)
-def authenticate(symbol,tf,stamp,signature,now=None):
+def authenticate(symbol,tf,stamp,signature,now=None,*,scope="chartx-ohlc-v1"):
     key=os.getenv("CHARTX_DATA_ACCESS_KEY","")
     if os.getenv("CHARTX_BRIDGE_ENABLED")!="1" or len(key)<32:
         raise PermissionError("ChartX bridge disabled")
@@ -27,7 +27,7 @@ def authenticate(symbol,tf,stamp,signature,now=None):
         raise PermissionError("Invalid bridge timestamp")
     if abs(int(time.time() if now is None else now)-int(stamp))>45:
         raise PermissionError("Expired bridge request")
-    expected=hmac.new(key.encode(),("chartx-ohlc-v1|"+symbol+"|"+tf+"|"+stamp).encode(),hashlib.sha256).hexdigest()
+    expected=hmac.new(key.encode(),(scope+"|"+symbol+"|"+tf+"|"+stamp).encode(),hashlib.sha256).hexdigest()
     if not isinstance(signature,str) or not re.fullmatch(r"[a-f0-9]{64}",signature) or not hmac.compare_digest(expected,signature):
         raise PermissionError("Invalid bridge signature")
     owner=os.getenv("OPTIONX_OWNER_USER_ID","").strip()
@@ -144,12 +144,13 @@ def clean_rows(rows,symbol,start,now,step):
 def candles(symbol,tf,stamp,signature):
     global LAST
     session=authenticate(symbol,tf,stamp,signature)
-    if not LOCK.acquire(blocking=False):raise ValueError("Angel request busy; retry")
+    if not LOCK.acquire(timeout=12):raise ValueError("Angel request busy; retry")
     try:
         now=time.time();key=(symbol,tf,session["verifiedAt"]);cached=CACHE.get(key)
         if cached and now-cached[0]<45:return cached[1]
-        if now-LAST<2:raise ValueError("Angel request rate limited; retry")
-        LAST=now
+        wait=2-(now-LAST)
+        if wait>0:time.sleep(wait)
+        now=time.time();LAST=now
         item=instruments(now).get(symbol)
         if not item:raise ValueError("Index/contract not uniquely verified in official master")
         exchange,token,contract=item;interval,step,days=INTERVAL[tf]
