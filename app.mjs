@@ -215,6 +215,11 @@ const confirmPassword=byId('confirmPassword');
 const recoveryStatus=message=>setText('recoveryStatus',message);
 let recoveryClient=null,recoveryFactor=null;
 
+function returnToSignIn(passwordUpdated=false){
+ history.replaceState(null,'',passwordUpdated?'/#password-updated':'/#signin');
+ location.reload();
+}
+
 function showRecovery(reset){
  recoveryGate.hidden=false;
  gate.hidden=true;
@@ -233,7 +238,7 @@ byId('forgotPassword').addEventListener('click',()=>{
 recoveryBack.addEventListener('click',async()=>{
  if(recoveryLink){
   if(recoveryClient)await recoveryClient.auth.signOut({scope:'local'}).catch(()=>{});
-  location.replace('/#signin');
+  returnToSignIn();
   return;
  }
  recoveryForm.reset();
@@ -320,7 +325,7 @@ recoveryForm.addEventListener('submit',async event=>{
   recoveryForm.reset();
   recoveryStatus('Password updated. Returning to sign in…');
   await recoveryClient.auth.signOut({scope:'local'}).catch(()=>{});
-  location.replace('/#password-updated');
+  returnToSignIn(true);
  }catch(error){
   recoveryStatus(recoveryLink
    ? (error.code==='weak_password'||error.code==='same_password'

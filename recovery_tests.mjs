@@ -27,10 +27,10 @@ function setup(hash='',{mfa=false}={}){
   async updateUser({password}){calls.push(['update',password]);return {error:null};},
   async signOut({scope}){calls.push(['signout',scope]);}
  };
- const location={hash,origin,pathname:'/',search:'',replace(path){calls.push(['redirect',path]);}};
+ const location={hash,origin,pathname:'/',search:'',reload(){calls.push(['reload']);}};
  const context={
   byId,location,URLSearchParams,gate:byId('authGate'),client:{auth},sessionUser:null,mode(){},
-  history:{replaceState(_state,_title,path){calls.push(['scrub',path]);}},
+  history:{replaceState(_state,_title,path){calls.push(['replace URL',path]);}},
   document:{querySelector(){return shell;}},
   setText(id,text){byId(id).textContent=text;},
   window:{supabase:{createClient(_url,_key,{auth:options}){
@@ -56,13 +56,15 @@ assert.equal(request.byId('authGate').hidden,false);
 
 const expired=setup('#error_code=otp_expired');
 await expired.ready;
-assert.deepEqual(expired.calls,[['scrub','/']]);
+assert.deepEqual(expired.calls,[['replace URL','/']]);
 assert.equal(expired.byId('recoverySubmit').disabled,true);
+await expired.byId('recoveryBack').click();
+assert.deepEqual(expired.calls.slice(1),[['replace URL','/#signin'],['reload']]);
 
 for(const mfa of [false,true]){
  const reset=setup('#type=recovery&access_token=access&refresh_token=refresh',{mfa});
  await reset.ready;
- assert.deepEqual(reset.calls,[['scrub','/'],['session','access','refresh']]);
+ assert.deepEqual(reset.calls,[['replace URL','/'],['session','access','refresh']]);
  assert.equal(reset.byId('recoverySubmit').disabled,false);
  reset.byId('newPassword').value='new test password';
  reset.byId('confirmPassword').value='different';
@@ -80,7 +82,7 @@ for(const mfa of [false,true]){
  await reset.submit();
  assert.deepEqual(reset.calls.slice(2),[
   ...(mfa?[['mfa','factor','000000'],['mfa','factor','123456']]:[]),
-  ['update','new test password'],['signout','local'],['redirect','/#password-updated']
+  ['update','new test password'],['signout','local'],['replace URL','/#password-updated'],['reload']
  ]);
 }
 console.log('PASS: password reset request, expired link, password match, MFA, isolated session and fixed redirect');
