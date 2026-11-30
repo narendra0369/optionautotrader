@@ -52,3 +52,5 @@ console.log('PASS: Stoxkart callback published in static dist, no real order rou
 
 // Broker-rule aware Greeks SL/TP research planner is tested with every website build.
 await import('./greeks_tests.mjs');
+
+await import('./recovery_tests.mjs');

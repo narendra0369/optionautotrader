@@ -106,7 +106,10 @@ const byId=id=>document.getElementById(id);
 const setText=(id,t)=>{byId(id).textContent=t;};
 const uploads={NIFTY:null,BANKNIFTY:null,BTC:null};
 let activeMarket='NIFTY',sessionUser=null,worker=null,lastRun=null,authMode='signup',saved=[];
-const client=window.supabase?.createClient?.(SUPABASE_URL,SUPABASE_PUBLISHABLE,{auth:{autoRefreshToken:true,persistSession:true,detectSessionInUrl:true}});
+const recoveryHash=new URLSearchParams(location.hash.slice(1));
+const recoveryLink=recoveryHash.get('type')==='recovery'||recoveryHash.get('error_code')==='otp_expired';
+if(recoveryLink)history.replaceState(null,'',location.pathname+location.search);
+const client=recoveryLink?null:window.supabase?.createClient?.(SUPABASE_URL,SUPABASE_PUBLISHABLE,{auth:{autoRefreshToken:true,persistSession:true,detectSessionInUrl:true}});
 const txt=(s)=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const short=(n,d=2)=>n==null||!Number.isFinite(n)?'—':Number(n).toFixed(d);
 const niceDate=t=>t?new Date(t).toLocaleString('en-IN',{dateStyle:'medium',timeStyle:'short'}):'—';
@@ -201,10 +204,146 @@ byId('authForm').addEventListener('submit',async e=>{
   if(authMode==='signup'&&!result.data.session)authMsg('Account created. Check your email to confirm, then return here and sign in.');else authMsg('Signed in successfully.');
  }catch(err){authMsg(err.message||'Authentication failed.');}finally{byId('authSubmit').disabled=false;}
 });
+const recoveryGate=byId('recoveryGate');
+const recoveryForm=byId('recoveryForm');
+const recoveryEmail=byId('recoveryEmail');
+const recoverySubmit=byId('recoverySubmit');
+const recoveryBack=byId('recoveryBack');
+const recoveryMfa=byId('recoveryMfa');
+const newPassword=byId('newPassword');
+const confirmPassword=byId('confirmPassword');
+const recoveryStatus=message=>setText('recoveryStatus',message);
+let recoveryClient=null,recoveryFactor=null;
+
+function showRecovery(reset){
+ recoveryGate.hidden=false;
+ gate.hidden=true;
+ document.querySelector('.app-shell').inert=true;
+ byId('recoveryEmailRow').hidden=reset;
+ recoveryEmail.disabled=reset;
+ setText('recoveryTitle',reset?'Choose a new OPTIONX password':'Reset your OPTIONX password');
+ setText('recoverySubmit',reset?'Update password':'Send reset email');
+}
+byId('forgotPassword').addEventListener('click',()=>{
+ showRecovery(false);
+ recoveryEmail.value=byId('email').value.trim();
+ recoveryStatus('Enter your OPTIONX account email.');
+ recoveryEmail.focus();
+});
+recoveryBack.addEventListener('click',async()=>{
+ if(recoveryLink){
+  if(recoveryClient)await recoveryClient.auth.signOut({scope:'local'}).catch(()=>{});
+  location.replace('/#signin');
+  return;
+ }
+ recoveryForm.reset();
+ recoveryGate.hidden=true;
+ document.querySelector('.app-shell').inert=false;
+ gate.hidden=!!sessionUser;
+ mode('signin');
+ byId('email').focus();
+});
+
+async function startRecovery(){
+ showRecovery(true);
+ recoverySubmit.disabled=true;
+ recoveryStatus('Checking your reset link…');
+ try{
+  const access_token=recoveryHash.get('access_token');
+  const refresh_token=recoveryHash.get('refresh_token');
+  if(recoveryHash.get('type')!=='recovery'||!access_token||!refresh_token)throw Error();
+  // Keep the recovery session out of the normal app, broker UI and browser storage.
+  recoveryClient=window.supabase.createClient(SUPABASE_URL,SUPABASE_PUBLISHABLE,{
+   auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false,storageKey:'optionx-password-recovery'}
+  });
+  const {data,error}=await recoveryClient.auth.setSession({access_token,refresh_token});
+  if(error||!data.session)throw Error();
+  const assurance=await recoveryClient.auth.mfa.getAuthenticatorAssuranceLevel();
+  if(assurance.error)throw Error();
+  if(assurance.data.nextLevel==='aal2'&&assurance.data.currentLevel!=='aal2'){
+   const factors=await recoveryClient.auth.mfa.listFactors();
+   recoveryFactor=factors.data?.totp?.find(factor=>factor.status==='verified')?.id;
+   if(factors.error||!recoveryFactor){
+    recoveryStatus('The account requires MFA. A verified OPTIONX Authenticator factor could not be loaded.');
+    return;
+   }
+   byId('recoveryMfaRow').hidden=false;
+   recoveryMfa.disabled=false;
+  }
+  byId('recoveryPasswords').hidden=false;
+  newPassword.disabled=false;
+  confirmPassword.disabled=false;
+  recoverySubmit.disabled=false;
+  recoveryStatus(recoveryFactor?'Enter your new password and your OPTIONX Authenticator code.':'Enter and confirm your new password.');
+  newPassword.focus();
+ }catch{
+  recoveryStatus('This reset link is invalid or expired. Go back to sign in and request a new email.');
+ }finally{
+  for(const key of [...recoveryHash.keys()])recoveryHash.delete(key);
+ }
+}
+
+recoveryForm.addEventListener('submit',async event=>{
+ event.preventDefault();
+ if(recoverySubmit.disabled)return;
+ if(recoveryLink&&newPassword.value!==confirmPassword.value){
+  recoveryStatus('The passwords do not match.');
+  confirmPassword.focus();
+  return;
+ }
+ recoverySubmit.disabled=true;
+ recoveryBack.disabled=true;
+ let completed=false;
+ try{
+  if(!recoveryLink){
+   if(!client)throw Error();
+   const result=await client.auth.resetPasswordForEmail(recoveryEmail.value.trim(),{redirectTo:location.origin+'/'});
+   if(result.error&&result.error.code!=='user_not_found')throw result.error;
+   recoveryStatus('If an account exists for this address, a reset link will arrive by email.');
+   return;
+  }
+  if(recoveryFactor){
+   const result=await recoveryClient.auth.mfa.challengeAndVerify({factorId:recoveryFactor,code:recoveryMfa.value});
+   recoveryMfa.value='';
+   if(result.error){
+    recoveryStatus('Authenticator verification failed. Try the latest OPTIONX code.');
+    recoveryMfa.focus();
+    return;
+   }
+   recoveryFactor=null;
+   recoveryMfa.disabled=true;
+   byId('recoveryMfaRow').hidden=true;
+  }
+  const {error}=await recoveryClient.auth.updateUser({password:newPassword.value});
+  if(error)throw error;
+  completed=true;
+  recoveryForm.reset();
+  recoveryStatus('Password updated. Returning to sign in…');
+  await recoveryClient.auth.signOut({scope:'local'}).catch(()=>{});
+  location.replace('/#password-updated');
+ }catch(error){
+  recoveryStatus(recoveryLink
+   ? (error.code==='weak_password'||error.code==='same_password'
+     ? 'Choose a stronger password that differs from your current password.'
+     : 'Password could not be updated. Try again or request a new reset link.')
+   : 'Reset request could not be completed. Please wait a moment and try again.');
+ }finally{
+  recoverySubmit.disabled=completed;
+  recoveryBack.disabled=completed;
+ }
+});
+
 byId('signOut').addEventListener('click',async()=>{if(client)await client.auth.signOut();sessionUser=null;gate.hidden=false;page('dashboard');});
-function setUser(user){sessionUser=user||null;paperController.setUser(sessionUser).catch(e=>setText('paperStatus','Account sync error: '+e.message));liveController.setUser(sessionUser).catch(e=>setText('liveStatus','Gateway status error: '+e.message));gate.hidden=!!user;setText('userButton',user?user.email?.split('@')[0]||'Account':'Sign in');setText('accountEmail',user?.email||'Not signed in');if(user)loadSaved();refreshOwnerMfa(user).catch(()=>mfaStatus('MFA status unavailable. Sign in again and retry.'));}
-if(!client){authMsg('Authentication unavailable: could not load Supabase client. Check internet and refresh.');}
+function setUser(user){sessionUser=user||null;paperController.setUser(sessionUser).catch(e=>setText('paperStatus','Account sync error: '+e.message));liveController.setUser(sessionUser).catch(e=>setText('liveStatus','Gateway status error: '+e.message));gate.hidden=!!user||!recoveryGate.hidden;setText('userButton',user?user.email?.split('@')[0]||'Account':'Sign in');setText('accountEmail',user?.email||'Not signed in');if(user)loadSaved();refreshOwnerMfa(user).catch(()=>mfaStatus('MFA status unavailable. Sign in again and retry.'));}
+if(recoveryLink){void startRecovery();}
+else if(!client){authMsg('Authentication unavailable: could not load Supabase client. Check internet and refresh.');}
 else{client.auth.onAuthStateChange((_event,session)=>setUser(session?.user));const {data,error}=await client.auth.getSession();if(error)authMsg(error.message);else setUser(data.session?.user);}
+if(location.hash==='#signin'||location.hash==='#password-updated'){
+ const updated=location.hash==='#password-updated';
+ history.replaceState(null,'',location.pathname+location.search);
+ mode('signin');
+ if(updated)authMsg('Password updated. Sign in with your new password.');
+}
 const chartController=mountCharts({onResearch:({market,timeframe,bars,source})=>{
  if(worker)stopWorker('Previous scan stopped because chart data changed.');
  uploads[market]={bars,name:source,timeframe};selectMarket(market);byId('labTimeframe').value=timeframe;
