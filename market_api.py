@@ -180,7 +180,7 @@ class Handler(BaseHTTPRequestHandler):
             params = parse_qs(path.query)
             symbol = params.get('symbol', [''])[0]
             cursor = params.get('after', ['0'])[0]
-            if symbol not in chartx_index_ticks.INSTRUMENTS or not cursor.isascii() or not cursor.isdigit() or len(cursor)>16:
+            if symbol not in (*chartx_index_ticks.INSTRUMENTS, 'NIFTY_FUT') or not cursor.isascii() or not cursor.isdigit() or len(cursor)>16:
                 return self._json(400, {'error': 'Unsupported index tick query'})
             try:
                 session = chartx_ohlc_bridge.authenticate(
@@ -197,6 +197,17 @@ class Handler(BaseHTTPRequestHandler):
                 return bool(current and current['verifiedAt'] == identity)
 
             credentials = {**session, 'key': session['apiKey']}
+            hub = chartx_index_ticks.HUB
+            instruments = chartx_index_ticks.INSTRUMENTS
+            if symbol == 'NIFTY_FUT':
+                try:
+                    exchange, token, _ = chartx_ohlc_bridge.instruments(int(time.time()))[symbol]
+                    if exchange != 'NFO':
+                        raise ValueError('Wrong derivatives exchange')
+                except (OSError, ValueError, KeyError):
+                    return self._json(503, {'error': 'Current NIFTY Futures contract unavailable'})
+                hub = chartx_index_ticks.FUTURES_HUB
+                instruments = {symbol: (2, token)}
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-store, no-transform')
@@ -204,11 +215,17 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self.wfile.write(b': connected\n\n')
                 self.wfile.flush()
-                for event in chartx_index_ticks.HUB.stream(credentials, valid, symbol, int(cursor)):
+                forwarded = 0
+                for event in hub.stream(credentials, valid, symbol, int(cursor), instruments):
                     self.wfile.write(event)
                     self.wfile.flush()
+                    if event.startswith(b'id:'):
+                        forwarded += 1
             except OSError:
                 pass
+            finally:
+                if symbol == 'NIFTY_FUT':
+                    print(f'CHARTX NIFTY_FUT bridge forwarded={locals().get("forwarded", 0)}', flush=True)
             return
         if path.path == '/api/chartx/ohlc':
             # Server-to-server read-only route. No browser origin, no broker login,
