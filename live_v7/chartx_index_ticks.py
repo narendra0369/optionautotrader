@@ -22,11 +22,11 @@ SYMBOLS = {value: key for key, value in INSTRUMENTS.items()}
 CLIENT_HEADERS = ("authorization", "x-api-key", "x-client-code", "x-feed-token")
 
 
-def decode_tick(payload, now):
+def decode_tick(payload, now, symbols=None):
     if len(payload) != 51 or payload[0] != 1:
         return None
     token = payload[2:27].split(b"\0", 1)[0].decode("ascii", errors="replace")
-    symbol = SYMBOLS.get((payload[1], token))
+    symbol = (SYMBOLS if symbols is None else symbols).get((payload[1], token))
     timestamp, price = struct.unpack_from("<qq", payload, 35)
     if not symbol or price <= 0 or not now - 30 <= timestamp / 1000 <= now + 5:
         return None
@@ -101,7 +101,8 @@ def frames(sock, active):
                 message.clear()
 
 
-def broker_ticks(session, active):
+def broker_ticks(session, active, instruments=INSTRUMENTS):
+    symbols = {value: name for name, value in instruments.items()}
     credentials = [session.get(key) for key in ("jwt", "key", "client", "feed")]
     if not all(isinstance(value, str) and re.fullmatch(r"[!-~]{1,8192}", value)
                for value in credentials):
@@ -138,8 +139,8 @@ def broker_ticks(session, active):
             subscription = {"correlationID": "cxindices", "action": 1, "params": {
                 "mode": 1, "tokenList": [
                     {"exchangeType": exchange, "tokens": [
-                        token for kind, token in INSTRUMENTS.values() if kind == exchange
-                    ]} for exchange in (1, 3)
+                        token for kind, token in instruments.values() if kind == exchange
+                    ]} for exchange in sorted({kind for kind, _ in instruments.values()})
                 ],
             }}
             send_frame(sock, 1, json.dumps(subscription, separators=(",", ":")).encode())
@@ -148,7 +149,7 @@ def broker_ticks(session, active):
                     if json.loads(message).get("errorCode"):
                         raise ValueError("Angel WebSocket subscription rejected")
                 if opcode == 2:
-                    tick = decode_tick(message, time.time())
+                    tick = decode_tick(message, time.time(), symbols)
                     if tick:
                         yield tick
 
@@ -162,17 +163,18 @@ class TickHub:
         self.worker = None
         self.cursor = time.time_ns() // 1000
 
-    def _run(self, session, valid):
+    def _run(self, session, valid, key, instruments):
         identity = session["verifiedAt"]
 
         def active():
-            return (self.session_id == identity and time.monotonic() < self.deadline
+            return (self.session_id == key and time.monotonic() < self.deadline
                     and valid(identity))
 
         try:
             while active():
                 try:
-                    for symbol, tick in broker_ticks(session, active):
+                    feed = broker_ticks(session, active) if instruments is INSTRUMENTS else broker_ticks(session, active, instruments)
+                    for symbol, tick in feed:
                         with self.condition:
                             if not active():
                                 return
@@ -188,31 +190,32 @@ class TickHub:
                     self.worker = None
                 self.condition.notify_all()
 
-    def stream(self, session, valid, symbol, after):
+    def stream(self, session, valid, symbol, after, instruments=INSTRUMENTS):
         identity = session["verifiedAt"]
+        key = (identity, tuple(instruments.items()))
         cutoff = time.monotonic() + 25
         with self.condition:
-            if self.session_id != identity:
-                self.session_id = identity
+            if self.session_id != key:
+                self.session_id = key
                 self.rows.clear()
                 self.worker = None
                 self.deadline = 0
             self.deadline = max(self.deadline, cutoff + 6)
             if self.worker is None:
-                self.worker = threading.Thread(target=self._run, args=(session, valid), daemon=True)
+                self.worker = threading.Thread(target=self._run, args=(session, valid, key, instruments), daemon=True)
                 self.worker.start()
             cursor = after if 0 < after <= self.cursor else self.cursor
         while time.monotonic() < cutoff and valid(identity):
             with self.condition:
-                if self.session_id != identity:
+                if self.session_id != key:
                     return
                 self.condition.wait_for(
-                    lambda: self.session_id != identity or any(
+                    lambda: self.session_id != key or any(
                         seq > cursor and name == symbol for seq, name, _ in reversed(self.rows)
                     ),
                     timeout=min(5, max(0, cutoff - time.monotonic())),
                 )
-                if self.session_id != identity or not valid(identity):
+                if self.session_id != key or not valid(identity):
                     return
                 batch = [(seq, tick) for seq, name, tick in self.rows if seq > cursor and name == symbol]
                 if batch:
@@ -225,3 +228,6 @@ class TickHub:
 
 
 HUB = TickHub()
+
+
+FUTURES_HUB = TickHub()
