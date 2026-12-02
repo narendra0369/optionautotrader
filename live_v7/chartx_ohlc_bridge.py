@@ -1,6 +1,7 @@
 """ChartX OHLC-only bridge, staged; reuses an already verified owner RAM session. No login or order access."""
 import codecs, datetime as dt, hashlib, hmac, json, math, os, re, ssl, threading, time
 import angel_gateway
+import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
 MASTER_URL="https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
@@ -157,15 +158,38 @@ def candles(symbol,tf,stamp,signature):
         end=dt.datetime.fromtimestamp(now,IST);start=end-dt.timedelta(days=days)
         headers={"Accept":"application/json","Content-Type":"application/json","User-Agent":"ChartXReadOnly/1.0","Authorization":"Bearer "+session["jwt"],"X-PrivateKey":session["apiKey"],"X-UserType":"USER","X-SourceID":"WEB",**angel_gateway.angel_client_identity_headers()}
         payload={"exchange":exchange,"symboltoken":token,"interval":interval,"fromdate":start.strftime("%Y-%m-%d %H:%M"),"todate":end.strftime("%Y-%m-%d %H:%M")}
-        try:
-            with request(urllib.request.Request(CANDLES_URL,headers=headers,data=json.dumps(payload).encode(),method="POST"),15) as r:
-                raw=r.read(2000001)
-            if len(raw)>2000000:raise ValueError()
-            response=json.loads(raw)
-        except Exception:raise ValueError("Angel candle request failed; verify session and broker access") from None
-        if not isinstance(response,dict) or response.get("status") is not True:raise ValueError("Angel rejected candle request; verify session and access")
-        rows=clean_rows(response.get("data"),symbol,int(start.timestamp())-step,int(now),step)
-        if not rows:raise ValueError("Angel returned no valid candles")
+        rows = []
+        # Retry a short, recent M1 window if the larger request returns no usable bars.
+        for attempt in range(2 if tf == '1m' else 1):
+            if attempt:
+                time.sleep(2)
+                LAST=time.time()
+                start=end-dt.timedelta(days=1)
+                payload["fromdate"]=start.strftime("%Y-%m-%d %H:%M")
+            try:
+                with request(urllib.request.Request(CANDLES_URL,headers=headers,data=json.dumps(payload).encode(),method="POST"),8) as r:
+                    raw=r.read(2000001)
+                if len(raw)>2000000:raise ValueError()
+                response=json.loads(raw)
+            except urllib.error.HTTPError as exc:
+                print(f'CHARTX OHLC {symbol} {tf} broker_http={exc.code}',flush=True)
+                if exc.code in (401,403,429):break
+                continue
+            except (OSError,ValueError) as exc:
+                print(f'CHARTX OHLC {symbol} {tf} request_error={type(exc).__name__}',flush=True)
+                continue
+            if isinstance(response,dict) and response.get("status") is True:
+                rows=clean_rows(response.get("data"),symbol,int(start.timestamp())-step,int(now),step)
+                if rows:break
+            else:
+                code=str(response.get("errorcode","")) if isinstance(response,dict) else ""
+                if re.fullmatch(r"[A-Z]{2}[0-9]{3,5}",code):
+                    print(f'CHARTX OHLC {symbol} {tf} broker_code={code}',flush=True)
+                    if code != 'AB1004':break
+        else:
+            raise ValueError("Angel did not return usable candles")
+        if not rows:
+            raise ValueError("Angel rejected candle request; verify session and access")
         result={"candles":rows,"source":"Angel SmartAPI OHLC snapshot • "+contract,"contract":contract,"fetched_at":int(now),"interval_seconds":step,"status":"Historical REST snapshots; not tick stream"}
         if len(CACHE)>80:CACHE.clear()
         CACHE[key]=(now,result);return result
