@@ -142,6 +142,29 @@ def clean_rows(rows,symbol,start,now,step):
             out[t]={"time":t,"open":o,"high":h,"low":l,"close":c,"volume":v,"partial":partial}
         except (TypeError,ValueError,OverflowError):continue
     return sorted(out.values(),key=lambda r:r["time"])[-2000:]
+def log_broker_http(symbol, tf, exc):
+    """Record only bounded provider metadata, never headers or response bodies."""
+    request_id = next((exc.headers.get(name, "") for name in
+                       ("x-request-id", "x-correlation-id", "cf-ray")
+                       if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", exc.headers.get(name, ""))), "-")
+    code = "-"
+    representation = "non_json"
+    try:
+        raw = exc.read(8193)
+        result = json.loads(raw) if len(raw) <= 8192 else None
+        if isinstance(result, dict):
+            representation = "json"
+            candidate = result.get("errorcode") or result.get("errorCode")
+            if isinstance(candidate, str) and re.fullmatch(r"[A-Z]{2}[0-9]{3,5}", candidate):
+                code = candidate
+    except (OSError, ValueError):
+        pass
+    finally:
+        exc.close()
+    print(f"CHARTX OHLC {symbol} {tf} broker_http={exc.code} broker_code={code} "
+          f"request_id={request_id} response_kind={representation}", flush=True)
+
+
 def candles(symbol,tf,stamp,signature):
     global LAST
     session=authenticate(symbol,tf,stamp,signature)
@@ -172,7 +195,7 @@ def candles(symbol,tf,stamp,signature):
                 if len(raw)>2000000:raise ValueError()
                 response=json.loads(raw)
             except urllib.error.HTTPError as exc:
-                print(f'CHARTX OHLC {symbol} {tf} broker_http={exc.code}',flush=True)
+                log_broker_http(symbol,tf,exc)
                 if exc.code in (401,403,429):break
                 continue
             except (OSError,ValueError) as exc:
