@@ -10,6 +10,7 @@ import ssl
 import struct
 import threading
 import time
+import uuid
 
 HOST = "smartapisocket.angelone.in"
 INSTRUMENTS = {
@@ -154,6 +155,17 @@ def broker_ticks(session, active, instruments=INSTRUMENTS):
                         yield tick
 
 
+def mark_nifty_ticks(feed, stream_id):
+    """Mark observed transport continuity, independent of exchange sequencing."""
+    ordinal = 0
+    for symbol, tick in feed:
+        if symbol == "NIFTY":
+            ordinal += 1
+            tick = {**tick, "capture": {"connection": stream_id, "ordinal": ordinal,
+                                         "received_ms": time.time_ns() // 1_000_000}}
+        yield symbol, tick
+
+
 class TickHub:
     def __init__(self):
         self.condition = threading.Condition()
@@ -174,7 +186,7 @@ class TickHub:
             while active():
                 try:
                     feed = broker_ticks(session, active) if instruments is INSTRUMENTS else broker_ticks(session, active, instruments)
-                    for symbol, tick in feed:
+                    for symbol, tick in mark_nifty_ticks(feed, uuid.uuid4().hex):
                         with self.condition:
                             if not active():
                                 return
